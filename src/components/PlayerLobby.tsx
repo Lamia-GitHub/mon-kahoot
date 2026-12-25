@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import { CheckCircle2, DoorOpen, Loader2 } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { onPageVisible } from '../lib/gameStorage'
+import { startSafetyPolling } from '../lib/realtime'
+import { useWakeLock } from '../lib/useWakeLock'
 import type { GameSession, Player } from '../types/database'
 
 export const KICKED_MESSAGE = "Tu as été retiré de la salle d'attente par l'hôte."
@@ -16,6 +18,7 @@ interface PlayerLobbyProps {
 export default function PlayerLobby({ player, session, onLeave, onStarted }: PlayerLobbyProps) {
   const [closed, setClosed] = useState(session.status === 'finished')
   const [leaving, setLeaving] = useState(false)
+  useWakeLock(!closed)
 
   // Références vers les derniers callbacks, pour ne pas se réabonner à chaque rendu
   const onStartedRef = useRef(onStarted)
@@ -28,6 +31,7 @@ export default function PlayerLobby({ player, session, onLeave, onStarted }: Pla
   // Suit en direct la partie (démarrage / fermeture) et sa propre présence (éjection par l'hôte)
   useEffect(() => {
     let cancelled = false
+    let connected = false
 
     function handle(s: GameSession) {
       if (cancelled) return
@@ -42,7 +46,7 @@ export default function PlayerLobby({ player, session, onLeave, onStarted }: Pla
     // Vérifie l'état réel (après abonnement, ou au retour sur l'onglet / déverrouillage du téléphone)
     async function refresh() {
       const [{ data: s }, { data: me, error: meError }] = await Promise.all([
-        supabase.from('game_sessions').select('*').eq('id', session.id).single(),
+        supabase.from('game_sessions').select('*').eq('id', session.id).maybeSingle(),
         supabase.from('players').select('id').eq('id', player.id).maybeSingle(),
       ])
       if (cancelled) return
@@ -66,14 +70,17 @@ export default function PlayerLobby({ player, session, onLeave, onStarted }: Pla
         },
       )
       .subscribe((s) => {
-        if (s === 'SUBSCRIBED' && !cancelled) void refresh()
+        connected = s === 'SUBSCRIBED'
+        if (connected && !cancelled) void refresh()
       })
 
     const stopVisible = onPageVisible(() => void refresh())
+    const stopPolling = startSafetyPolling(() => void refresh(), () => connected)
 
     return () => {
       cancelled = true
       stopVisible()
+      stopPolling()
       void supabase.removeChannel(channel)
     }
   }, [session.id, player.id])
@@ -88,7 +95,7 @@ export default function PlayerLobby({ player, session, onLeave, onStarted }: Pla
   }
 
   return (
-    <main className="flex min-h-screen flex-col items-center justify-center gap-8 bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600 p-6 text-center text-white">
+    <main className="flex min-h-dvh flex-col items-center justify-center gap-8 bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600 p-6 text-center text-white">
       <p className="rounded-full bg-black/25 px-4 py-1.5 text-sm font-bold tracking-wider">
         PIN {session.pin}
       </p>

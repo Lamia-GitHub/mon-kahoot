@@ -1,5 +1,6 @@
 import { BarChart3, PlusCircle } from 'lucide-react'
 import type { GameSession } from '../types/database'
+import ActiveGames from './ActiveGames'
 import HomeLayout from './HomeLayout'
 import QuizList from './QuizList'
 
@@ -7,11 +8,12 @@ interface AdminHomeProps {
   onCreateQuiz: () => void
   onOpenStats: () => void
   onLaunched: (session: GameSession, quizTitle: string) => void
+  onResume: (session: GameSession, quizTitle: string) => void
   onEditQuiz: (quizId: string) => void
 }
 
 // Espace Animateur (#/admin), affiché seulement après la saisie du code secret
-export default function AdminHome({ onCreateQuiz, onOpenStats, onLaunched, onEditQuiz }: AdminHomeProps) {
+export default function AdminHome({ onCreateQuiz, onOpenStats, onLaunched, onResume, onEditQuiz }: AdminHomeProps) {
   return (
     <HomeLayout subtitle="Espace hôte">
       <button
@@ -31,6 +33,8 @@ export default function AdminHome({ onCreateQuiz, onOpenStats, onLaunched, onEdi
         <BarChart3 className="h-6 w-6" />
         Statistiques
       </button>
+
+      <ActiveGames onResume={onResume} />
 
       <QuizList onLaunched={onLaunched} onEdit={onEditQuiz} />
     </HomeLayout>

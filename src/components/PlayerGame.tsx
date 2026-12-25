@@ -1,31 +1,41 @@
 import { useEffect, useState } from 'react'
-import { CheckCircle2, Clock, Home, Loader2, Medal, Send, XCircle } from 'lucide-react'
+import { CheckCircle2, Clock, Home, Loader2, LogOut, Medal, Send, XCircle } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { onPageVisible, playerStorage } from '../lib/gameStorage'
 import { ANSWER_STYLES, visibleChoices } from '../lib/answerStyles'
+import { isNetworkError } from '../lib/errors'
 import { ordinal, rankOf, sortByScore } from '../lib/ranking'
+import { mostAdvanced, startSafetyPolling } from '../lib/realtime'
+import { useWakeLock } from '../lib/useWakeLock'
 import type { Answer, GameSession, Player, Question } from '../types/database'
 
-// Réponse du joueur pour une question d'une partie donnée (filtre strict, jamais celle d'un autre)
+const RETRY_MS = 2_000 // nouvelle tentative après une lecture échouée (coupure réseau)
+
+const wait = (ms: number) => new Promise((resolve) => window.setTimeout(resolve, ms))
+
+// Réponse du joueur pour une question d'une partie donnée (filtre strict, jamais celle d'un autre).
+// null = aucune réponse enregistrée ; une lecture échouée lève une erreur, pour ne jamais
+// confondre « pas de réponse » et « pas de réseau ».
 async function fetchOwnAnswer(sessionId: string, playerId: string, questionId: string): Promise<Answer | null> {
-  const { data } = await supabase
+  const { data, error } = await supabase
     .from('answers')
     .select('*')
     .eq('session_id', sessionId)
     .eq('player_id', playerId)
     .eq('question_id', questionId)
     .maybeSingle()
+  if (error) throw error
   return data
 }
 
-// Rappel de la réponse enregistrée (forme + couleur), pour que le joueur sache ce qu'il a choisi
-function ChosenAnswer({ choiceIndex }: { choiceIndex: number }) {
+// Rappel d'une réponse (forme + couleur) : celle qu'il a choisie, ou la bonne réponse
+function AnswerReminder({ label, choiceIndex, testId }: { label: string; choiceIndex: number; testId: string }) {
   const style = ANSWER_STYLES[choiceIndex]
   if (!style) return null
   const Icon = style.icon
   return (
-    <p className="flex items-center gap-2 rounded-full bg-black/20 px-4 py-1.5 text-base font-bold" data-testid="chosen-answer">
-      Ta réponse :
+    <p className="flex items-center gap-2 rounded-full bg-black/20 px-4 py-1.5 text-base font-bold" data-testid={testId}>
+      {label}
       <span className={`flex h-7 w-7 items-center justify-center rounded-md ${style.bg}`}>
         <Icon className="h-4 w-4 fill-white text-white" />
       </span>
@@ -51,6 +61,9 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   const [sending, setSending] = useState(false)
   // Erreur d'envoi, rattachée à la question concernée (disparaît à la question suivante)
   const [sendError, setSendError] = useState<{ questionId: string; message: string } | null>(null)
+  // Bonne réponse de la question affichée en résultats (lue seulement après la clôture)
+  const [correctIndex, setCorrectIndex] = useState<number | null>(null)
+  useWakeLock(session.status !== 'finished')
 
   const index = session.current_question_index
   const question = questions?.[index] ?? null
@@ -59,15 +72,20 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   // Questions du quiz (nombre de choix uniquement)
   useEffect(() => {
     let cancelled = false
-    void supabase
-      .from('questions')
-      .select('id, position, choices')
-      .eq('quiz_id', session.quiz_id)
-      .is('archived_at', null)
-      .order('position')
-      .then(({ data }) => {
-        if (!cancelled && data) setQuestions(data)
-      })
+    void (async () => {
+      // Sans les questions, aucun bouton de réponse : on réessaie jusqu'au retour du réseau
+      while (!cancelled) {
+        const { data } = await supabase
+          .from('questions')
+          .select('id, position, choices')
+          .eq('quiz_id', session.quiz_id)
+          .is('archived_at', null)
+          .order('position')
+        if (cancelled) return
+        if (data) return setQuestions(data)
+        await wait(RETRY_MS)
+      }
+    })()
     return () => {
       cancelled = true
     }
@@ -76,27 +94,32 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   // Suit la partie en direct (nouvelle question, résultats, fin)
   useEffect(() => {
     let cancelled = false
+    let connected = false
+    const update = (incoming: GameSession) => setSession((current) => mostAdvanced(current, incoming))
     const channel = supabase
       .channel(`player-game-${session.id}-${crypto.randomUUID()}`)
       .on(
         'postgres_changes',
         { event: 'UPDATE', schema: 'public', table: 'game_sessions', filter: `id=eq.${session.id}` },
-        (payload) => setSession(payload.new as GameSession),
+        (payload) => update(payload.new as GameSession),
       )
       .subscribe((s) => {
-        if (s === 'SUBSCRIBED' && !cancelled) void refresh()
+        connected = s === 'SUBSCRIBED'
+        if (connected && !cancelled) void refresh()
       })
 
     // Rattrape l'état réel : après (ré)abonnement et au retour sur l'onglet / déverrouillage du téléphone
     async function refresh() {
       const { data } = await supabase.from('game_sessions').select('*').eq('id', session.id).single()
-      if (!cancelled && data) setSession(data)
+      if (!cancelled && data) update(data)
     }
     const stopVisible = onPageVisible(() => void refresh())
+    const stopPolling = startSafetyPolling(() => void refresh(), () => connected)
 
     return () => {
       cancelled = true
       stopVisible()
+      stopPolling()
       void supabase.removeChannel(channel)
     }
   }, [session.id])
@@ -112,9 +135,13 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   useEffect(() => {
     if (session.status !== 'question' || !currentQuestionId) return
     let cancelled = false
-    void fetchOwnAnswer(session.id, player.id, currentQuestionId).then((answer) => {
-      if (!cancelled && answer) setMyAnswers((m) => ({ ...m, [answer.question_id]: answer }))
-    })
+    fetchOwnAnswer(session.id, player.id, currentQuestionId)
+      .then((answer) => {
+        if (!cancelled && answer) setMyAnswers((m) => ({ ...m, [answer.question_id]: answer }))
+      })
+      .catch(() => {
+        // Lecture impossible : les boutons restent affichés, Supabase refuse de toute façon un doublon
+      })
     return () => {
       cancelled = true
     }
@@ -125,20 +152,37 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   // classement de CETTE partie donne son score total et son rang.
   // Clé « statut:question » des résultats relus : évite d'afficher ceux de la question précédente
   const [loadedResultsKey, setLoadedResultsKey] = useState<string | null>(null)
-  const resultsKey = `${session.status}:${currentQuestionId ?? ""}`
-  const resultsLoaded = loadedResultsKey === resultsKey
+  const resultsKey = `${session.status}:${currentQuestionId ?? ''}`
+  // Sans la liste des questions, on ne sait pas encore de quelle réponse parler : on attend
+  const resultsLoaded = questions !== null && loadedResultsKey === resultsKey
   useEffect(() => {
     if (session.status !== 'results' && session.status !== 'finished') return
     let cancelled = false
     setRanking(null)
-    void (async () => {
-      const [{ data: players }, answer] = await Promise.all([
+    setCorrectIndex(null)
+
+    async function loadResults() {
+      const questionId = session.status === 'results' ? currentQuestionId : undefined
+      const [playersRes, answer, correctRes] = await Promise.all([
         supabase.from('players').select('*').eq('session_id', session.id),
-        session.status === 'results' && currentQuestionId
-          ? fetchOwnAnswer(session.id, player.id, currentQuestionId)
-          : Promise.resolve(null),
+        questionId ? fetchOwnAnswer(session.id, player.id, questionId) : null,
+        questionId ? supabase.from('questions').select('correct_index').eq('id', questionId).single() : null,
       ])
-      if (cancelled) return
+      if (playersRes.error) throw playersRes.error
+      if (correctRes?.error) throw correctRes.error
+      return { players: playersRes.data, answer, correctIndex: correctRes?.data.correct_index ?? null }
+    }
+
+    void (async () => {
+      // Coupure réseau : on réessaie plutôt que d'annoncer à tort « Temps écoulé ! »
+      let results: Awaited<ReturnType<typeof loadResults>> | null = null
+      while (!results) {
+        results = await loadResults().catch(() => null)
+        if (cancelled) return
+        if (!results) await wait(RETRY_MS)
+        if (cancelled) return
+      }
+      const { players, answer } = results
       if (session.status === 'results' && currentQuestionId) {
         setMyAnswers((m) => {
           const next = { ...m }
@@ -147,8 +191,9 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
           return next
         })
       }
-      setRanking(players ? sortByScore(players) : [])
-      setLoadedResultsKey(`${session.status}:${currentQuestionId ?? ""}`)
+      setCorrectIndex(results.correctIndex)
+      setRanking(sortByScore(players))
+      setLoadedResultsKey(`${session.status}:${currentQuestionId ?? ''}`)
     })()
     return () => {
       cancelled = true
@@ -164,15 +209,26 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
       .insert({ session_id: session.id, player_id: player.id, question_id: question.id, choice_index: choiceIndex })
       .select('*')
       .single()
+    if (error?.code === '23505') {
+      // Déjà enregistrée (ex. réseau coupé juste après l'envoi) : on affiche celle qui compte
+      const recorded = await fetchOwnAnswer(session.id, player.id, question.id).catch(() => null)
+      setSending(false)
+      if (recorded) setMyAnswers((m) => ({ ...m, [recorded.question_id]: recorded }))
+      else setSendError({ questionId: question.id, message: 'Tu as déjà répondu à cette question.' })
+      return
+    }
     setSending(false)
     if (error) {
       setSendError({
         questionId: question.id,
-        message: error.code === '23505'
-          ? 'Tu as déjà répondu à cette question.'
-          : error.message.includes('pas ouvertes') || error.message.includes('question en cours')
+        message:
+          error.message.includes('pas ouvertes') || error.message.includes('question en cours')
             ? 'Trop tard, la question est terminée !'
-            : `Réponse non envoyée : ${error.message}`,
+            : error.message.includes('ne fait pas partie')
+              ? 'Tu ne fais plus partie de cette partie.'
+              : isNetworkError(error)
+                ? 'Connexion perdue : ta réponse n’est pas partie. Réessaie vite !'
+                : `Réponse non envoyée : ${error.message}`,
       })
       return
     }
@@ -184,15 +240,32 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   const me = ranking?.find((p) => p.id === player.id)
   const rank = ranking ? rankOf(ranking, player.id) : null
 
+  function handleQuit() {
+    if (window.confirm('Quitter la partie ? Tu ne pourras plus y revenir.')) onLeave()
+  }
+
   const header = (
-    <header className="flex items-center justify-between bg-black/20 px-4 py-3 text-white">
-      <span className="font-black">{player.nickname}</span>
+    <header className="flex items-center justify-between gap-3 bg-black/20 px-4 py-3 text-white">
+      <span className="min-w-0 truncate font-black">{player.nickname}</span>
       {questions && index >= 0 && session.status !== 'finished' && (
-        <span className="rounded-full bg-white/20 px-3 py-1 text-sm font-bold">
+        <span className="shrink-0 rounded-full bg-white/20 px-3 py-1 text-sm font-bold">
           Question {Math.min(index + 1, questions.length)}/{questions.length}
         </span>
       )}
-      <span className="text-sm font-semibold text-white/80">PIN {session.pin}</span>
+      <span className="flex shrink-0 items-center gap-2 text-sm font-semibold text-white/80">
+        PIN {session.pin}
+        {session.status !== 'finished' && (
+          <button
+            type="button"
+            onClick={handleQuit}
+            title="Quitter la partie"
+            aria-label="Quitter la partie"
+            className="rounded-lg p-1.5 text-white/60 hover:bg-white/15 hover:text-white"
+          >
+            <LogOut className="h-4 w-4" />
+          </button>
+        )}
+      </span>
     </header>
   )
 
@@ -201,7 +274,7 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
     const total = ranking?.length ?? 0
     const onPodium = rank !== null && rank <= 3
     return (
-      <main className="flex min-h-screen flex-col bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600">
+      <main className="flex min-h-dvh flex-col bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600">
         {header}
         <div className="flex flex-1 flex-col items-center justify-center gap-6 p-6 text-center text-white">
           {!ranking ? (
@@ -240,7 +313,7 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
   if (session.status === 'results') {
     if (!resultsLoaded) {
       return (
-        <main className="flex min-h-screen flex-col bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600">
+        <main className="flex min-h-dvh flex-col bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600">
           {header}
           <div className="flex flex-1 items-center justify-center text-white">
             <Loader2 className="h-12 w-12 animate-spin" />
@@ -249,12 +322,14 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
       )
     }
     const correct = myAnswer?.is_correct ?? false
-    const bg = !myAnswer ? 'from-gray-700 to-gray-800' : correct ? 'from-green-600 to-emerald-700' : 'from-red-600 to-rose-700'
+    // Bon choix mais reçu après la fin du temps : 0 point, sans dire à tort que c'était faux
+    const tooLate = myAnswer !== undefined && !correct && myAnswer.choice_index === correctIndex
+    const bg = !myAnswer || tooLate ? 'from-gray-700 to-gray-800' : correct ? 'from-green-600 to-emerald-700' : 'from-red-600 to-rose-700'
     return (
-      <main className={`flex min-h-screen flex-col bg-gradient-to-br ${bg}`}>
+      <main className={`flex min-h-dvh flex-col bg-gradient-to-br ${bg}`}>
         {header}
         <div className="flex flex-1 flex-col items-center justify-center gap-6 p-6 text-center text-white">
-          {!myAnswer ? (
+          {!myAnswer || tooLate ? (
             <Clock className="h-24 w-24" />
           ) : correct ? (
             <CheckCircle2 className="h-24 w-24" />
@@ -262,12 +337,17 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
             <XCircle className="h-24 w-24" />
           )}
           <h1 className="text-5xl font-black">
-            {!myAnswer ? 'Temps écoulé !' : correct ? 'Bonne réponse !' : 'Raté !'}
+            {!myAnswer ? 'Temps écoulé\u00a0!' : tooLate ? 'Bon choix, mais trop tard\u00a0!' : correct ? 'Bonne réponse\u00a0!' : 'Raté\u00a0!'}
           </h1>
           <p className="rounded-full bg-black/20 px-6 py-2 text-2xl font-black">
             +{myAnswer?.points_awarded ?? 0} points
           </p>
-          {myAnswer && <ChosenAnswer choiceIndex={myAnswer.choice_index} />}
+          {myAnswer && (
+            <AnswerReminder label="Ta réponse :" choiceIndex={myAnswer.choice_index} testId="chosen-answer" />
+          )}
+          {!correct && !tooLate && correctIndex !== null && (
+            <AnswerReminder label="Bonne réponse :" choiceIndex={correctIndex} testId="correct-answer" />
+          )}
           {!ranking ? (
             <Loader2 className="h-8 w-8 animate-spin" />
           ) : (
@@ -288,7 +368,7 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
 
   // ------------------------------------------------------------------ Question en cours
   return (
-    <main className="flex min-h-screen flex-col bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600">
+    <main className="flex min-h-dvh flex-col bg-gradient-to-br from-violet-800 via-purple-700 to-fuchsia-600">
       {header}
       {!question ? (
         <div className="flex flex-1 items-center justify-center text-white">
@@ -305,9 +385,9 @@ export default function PlayerGame({ player, session: initialSession, onLeave }:
             )
           })()}
           <h1 className="flex items-center gap-3 text-4xl font-black">
-            <Send className="h-9 w-9" /> Réponse envoyée !
+            <Send className="h-9 w-9" /> Réponse envoyée&nbsp;!
           </h1>
-          <ChosenAnswer choiceIndex={myAnswer.choice_index} />
+          <AnswerReminder label="Ta réponse :" choiceIndex={myAnswer.choice_index} testId="chosen-answer" />
           <p className="flex items-center gap-2 text-xl text-white/85">
             <Loader2 className="h-5 w-5 animate-spin" /> En attente des autres…
           </p>

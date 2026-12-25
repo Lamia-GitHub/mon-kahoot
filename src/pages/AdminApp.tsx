@@ -22,6 +22,13 @@ type View =
   | { name: 'host-lobby'; session: GameSession; quizTitle: string }
   | { name: 'host-game'; session: GameSession; quizTitle: string; resumed: boolean }
 
+// Écran correspondant à l'état réel d'une partie (reprise après rafraîchissement ou depuis l'accueil)
+function viewForSession(session: GameSession, quizTitle: string): View {
+  return session.status === 'lobby'
+    ? { name: 'host-lobby', session, quizTitle }
+    : { name: 'host-game', session, quizTitle, resumed: true }
+}
+
 // Interface Animateur (#/admin) : le code secret est demandé à l'ouverture
 // (une fois par onglet), puis chaque écran interne revient à l'espace animateur.
 // La partie animée est mémorisée dans l'onglet : un rafraîchissement y ramène.
@@ -33,6 +40,15 @@ export default function AdminApp() {
   const goHome = () => {
     hostStorage.clear()
     setView({ name: 'home' })
+  }
+
+  // Reprise d'une partie restée ouverte : son état est relu, il a pu changer depuis l'affichage
+  async function resumeGame(listed: GameSession, quizTitle: string) {
+    setView({ name: 'restoring' })
+    const { data } = await supabase.from('game_sessions').select('*').eq('id', listed.id).maybeSingle()
+    if (!data || data.status === 'finished') return setView({ name: 'home' })
+    hostStorage.save({ hostGameSessionId: data.id, quizTitle })
+    setView(viewForSession(data, quizTitle))
   }
 
   // Reprise de la partie animée après un rafraîchissement (une fois le code saisi)
@@ -53,11 +69,7 @@ export default function AdminApp() {
         hostStorage.clear()
         return setView({ name: 'home' })
       }
-      setView(
-        session.status === 'lobby'
-          ? { name: 'host-lobby', session, quizTitle: stored.quizTitle }
-          : { name: 'host-game', session, quizTitle: stored.quizTitle, resumed: true },
-      )
+      setView(viewForSession(session, stored.quizTitle))
     })()
     return () => {
       cancelled = true
@@ -109,6 +121,7 @@ export default function AdminApp() {
             hostStorage.save({ hostGameSessionId: session.id, quizTitle })
             setView({ name: 'host-lobby', session, quizTitle })
           }}
+          onResume={(session, quizTitle) => void resumeGame(session, quizTitle)}
           onEditQuiz={(quizId) => setView({ name: 'edit', quizId })}
         />
       )

@@ -2,7 +2,9 @@ import { useEffect, useState } from 'react'
 import { AlertTriangle, Loader2, Play, Users, Wifi, WifiOff, X } from 'lucide-react'
 import { supabase } from '../lib/supabase'
 import { supabaseErrorDetails } from '../lib/errors'
+import { startSafetyPolling } from '../lib/realtime'
 import { participantUrl } from '../lib/route'
+import { useWakeLock } from '../lib/useWakeLock'
 import { QRCodeSVG } from 'qrcode.react'
 import type { GameSession, Player } from '../types/database'
 
@@ -36,9 +38,26 @@ export default function HostLobby({ session, quizTitle, onExit, onStarted }: Hos
   const [realtime, setRealtime] = useState<RealtimeState>('connecting')
   const [error, setError] = useState<string[] | null>(null)
   const [busy, setBusy] = useState(false)
+  useWakeLock()
 
   useEffect(() => {
     let cancelled = false
+    let connected = false
+
+    // Relit la liste réelle : ajoute les arrivées manquées et retire les départs manqués
+    async function refresh() {
+      const { data, error } = await supabase.from('players').select('*').eq('session_id', session.id)
+      if (cancelled) return
+      if (error) {
+        setError(['Impossible de charger les participants.', ...supabaseErrorDetails(error)])
+        return
+      }
+      setError(null)
+      const ids = new Set(data.map((p) => p.id))
+      const latest = data.reduce((max, p) => (p.joined_at > max ? p.joined_at : max), '')
+      // Un participant arrivé pendant la lecture (plus récent que tous ceux lus) est conservé
+      setPlayers((ps) => mergePlayers(ps.filter((p) => ids.has(p.id) || p.joined_at > latest), data))
+    }
 
     // Nom de canal unique : évite les conflits si le composant est monté deux fois (StrictMode)
     const channel = supabase
@@ -57,25 +76,22 @@ export default function HostLobby({ session, quizTitle, onExit, onStarted }: Hos
           setPlayers((ps) => ps.filter((p) => p.id !== removedId))
         },
       )
-      .subscribe(async (status) => {
+      .subscribe((status) => {
         if (cancelled) return
-        if (status === 'SUBSCRIBED') {
+        connected = status === 'SUBSCRIBED'
+        if (connected) {
           setRealtime('connected')
-          // Charge les joueurs déjà présents (ceux arrivés avant l'abonnement)
-          const { data, error } = await supabase
-            .from('players')
-            .select('*')
-            .eq('session_id', session.id)
-          if (cancelled) return
-          if (error) setError(['Impossible de charger les participants.', ...supabaseErrorDetails(error)])
-          else setPlayers((ps) => mergePlayers(ps, data))
+          void refresh() // participants arrivés avant l'abonnement
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           setRealtime('error')
         }
       })
 
+    const stopPolling = startSafetyPolling(() => void refresh(), () => connected)
+
     return () => {
       cancelled = true
+      stopPolling()
       void supabase.removeChannel(channel)
     }
   }, [session.id])
@@ -184,12 +200,12 @@ export default function HostLobby({ session, quizTitle, onExit, onStarted }: Hos
                 realtime === 'connected'
                   ? 'bg-green-500/25 text-green-100'
                   : realtime === 'error'
-                    ? 'bg-red-500/30 text-red-100'
+                    ? 'bg-amber-500/30 text-amber-100'
                     : 'bg-white/15 text-white/80'
               }`}
             >
               {realtime === 'error' ? <WifiOff className="h-4 w-4" /> : <Wifi className="h-4 w-4" />}
-              {realtime === 'connected' ? 'En direct' : realtime === 'error' ? 'Temps réel indisponible' : 'Connexion…'}
+              {realtime === 'connected' ? 'En direct' : realtime === 'error' ? 'Actualisation toutes les 3 s' : 'Connexion…'}
             </span>
           </div>
 
@@ -231,7 +247,6 @@ export default function HostLobby({ session, quizTitle, onExit, onStarted }: Hos
             )}
           </div>
         )}
-
 
         {/* Joueurs */}
         {players.length === 0 ? (

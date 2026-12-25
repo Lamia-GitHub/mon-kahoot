@@ -1,18 +1,16 @@
 import { useState, type FormEvent } from 'react'
 import { AlertTriangle, Gamepad2, Loader2 } from 'lucide-react'
+import { isNetworkError } from '../lib/errors'
+import { pinFromUrl } from '../lib/route'
 import { supabase } from '../lib/supabase'
 import type { GameSession, Player } from '../types/database'
 import HomeLayout from './HomeLayout'
 
+const OFFLINE_MESSAGE = "Le serveur ne répond pas. Vérifie ta connexion internet et réessaie, ou préviens l'hôte."
+
 interface PlayerHomeProps {
   onJoined: (player: Player, session: GameSession) => void
   notice?: string | null // message affiché en haut (ex. joueur retiré de la partie)
-}
-
-// PIN transmis par le QR code de l'hôte : ?pin=123456
-function pinFromUrl(): string {
-  const pin = new URLSearchParams(window.location.search).get('pin') ?? ''
-  return /^\d{6}$/.test(pin) ? pin : ''
 }
 
 // Retire ?pin= de l'adresse (le PIN d'une partie terminée ne doit pas être resservi)
@@ -50,7 +48,7 @@ export default function PlayerHome({ onJoined, notice }: PlayerHomeProps) {
         .maybeSingle()
 
       if (sessionError) {
-        setJoinError(`Erreur Supabase : ${sessionError.message}`)
+        setJoinError(isNetworkError(sessionError) ? OFFLINE_MESSAGE : `Erreur du serveur : ${sessionError.message}`)
         return
       }
       if (!session) {
@@ -73,7 +71,9 @@ export default function PlayerHome({ onJoined, notice }: PlayerHomeProps) {
         setJoinError(
           playerError.code === '23505'
             ? `Le pseudo « ${nickname.trim()} » est déjà pris dans cette partie. Choisis-en un autre.`
-            : `Impossible de rejoindre la partie : ${playerError.message}`,
+            : isNetworkError(playerError)
+              ? OFFLINE_MESSAGE
+              : `Impossible de rejoindre la partie : ${playerError.message}`,
         )
         return
       }

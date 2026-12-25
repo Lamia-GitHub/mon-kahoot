@@ -1,15 +1,16 @@
-import type { Player } from '../types/database'
-
 // Classement par score décroissant (à égalité : ordre d'arrivée)
-export function sortByScore(players: Player[]): Player[] {
+export function sortByScore<T extends { score: number; joined_at: string }>(players: T[]): T[] {
   return [...players].sort((a, b) => b.score - a.score || a.joined_at.localeCompare(b.joined_at))
 }
 
-// Position d'un joueur (1 = premier). Les ex-aequo partagent la même position.
-export function rankOf(players: Player[], playerId: string): number | null {
-  const me = players.find((p) => p.id === playerId)
-  if (!me) return null
-  return 1 + players.filter((p) => p.score > me.score).length
+// Place d'un participant (1 = premier), identique à celle affichée sur l'écran de l'hôte :
+// une égalité est départagée par l'ordre d'arrivée, partout de la même façon.
+export function rankOf<T extends { id: string; score: number; joined_at: string }>(
+  players: T[],
+  playerId: string,
+): number | null {
+  const position = sortByScore(players).findIndex((p) => p.id === playerId)
+  return position === -1 ? null : position + 1
 }
 
 export function ordinal(rank: number): string {

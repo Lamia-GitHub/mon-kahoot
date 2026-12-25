@@ -1,8 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { PostgrestError } from '@supabase/supabase-js'
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
+  ArrowUp,
   CheckCircle2,
   Clock,
   Loader2,
@@ -65,6 +67,15 @@ function draftFromQuestion(q: Question): DraftQuestion {
   }
 }
 
+function isEmptyQuestion(q: DraftQuestion): boolean {
+  return !q.text.trim() && q.choices.every((c) => !c.trim()) && !q.explanationText.trim() && !q.explanationImage
+}
+
+// Contenu comparable du brouillon (sans les identifiants locaux), pour savoir s'il a changé
+function snapshot(title: string, questions: DraftQuestion[]): string {
+  return JSON.stringify([title, questions.map(({ key: _key, ...content }) => content)])
+}
+
 // Vérifie le quiz avant envoi ; renvoie la liste des problèmes (vide si OK)
 function validate(title: string, questions: DraftQuestion[]): string[] {
   const problems: string[] = []
@@ -109,6 +120,29 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
 
   const saving = status.kind === 'saving'
 
+  // Dernier état chargé ou enregistré : sert à prévenir avant de perdre des modifications
+  const savedSnapshot = useRef(snapshot(title, questions))
+  const editing = load.kind === 'ready' && status.kind !== 'success'
+  const hasUnsavedChanges = () => editing && snapshot(title, questions) !== savedSnapshot.current
+  const hasUnsavedChangesRef = useRef(hasUnsavedChanges)
+  useEffect(() => {
+    hasUnsavedChangesRef.current = hasUnsavedChanges
+  })
+
+  // Fermeture ou rafraîchissement de l'onglet : le navigateur demande confirmation
+  useEffect(() => {
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasUnsavedChangesRef.current()) e.preventDefault()
+    }
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [])
+
+  function handleBack() {
+    if (hasUnsavedChanges() && !window.confirm('Quitter sans enregistrer ? Tes modifications seront perdues.')) return
+    onBack()
+  }
+
   // Mode modification : chargement du quiz et de toutes ses questions
   useEffect(() => {
     if (!quizId) return
@@ -125,9 +159,11 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
         setLoad({ kind: 'error', details: supabaseErrorDetails(error) })
         return
       }
-      setTitle(data.title)
       const sorted = [...data.questions].sort((a, b) => (a.position ?? 0) - (b.position ?? 0))
-      setQuestions(sorted.length > 0 ? sorted.map(draftFromQuestion) : [newQuestion()])
+      const drafts = sorted.length > 0 ? sorted.map(draftFromQuestion) : [newQuestion()]
+      savedSnapshot.current = snapshot(data.title, drafts)
+      setTitle(data.title)
+      setQuestions(drafts)
       setLoad({ kind: 'ready' })
     })()
     return () => {
@@ -152,13 +188,28 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
     if (status.kind === 'error') setStatus({ kind: 'idle' })
   }
 
-  function removeQuestion(key: string) {
-    setQuestions((qs) => qs.filter((q) => q.key !== key))
+  function removeQuestion(question: DraftQuestion, number: number) {
+    if (!isEmptyQuestion(question) && !window.confirm(`Supprimer la question ${number} ?`)) return
+    setQuestions((qs) => qs.filter((q) => q.key !== question.key))
+  }
+
+  // Échange une question avec sa voisine (-1 = monter, 1 = descendre)
+  function moveQuestion(index: number, offset: -1 | 1) {
+    setQuestions((qs) => {
+      const target = index + offset
+      if (target < 0 || target >= qs.length) return qs
+      const next = [...qs]
+      ;[next[index], next[target]] = [next[target], next[index]]
+      return next
+    })
+    if (status.kind === 'error') setStatus({ kind: 'idle' }) // les numéros des messages ont changé
   }
 
   function resetForm() {
+    const blank = [newQuestion()]
+    savedSnapshot.current = snapshot('', blank)
     setTitle('')
-    setQuestions([newQuestion()])
+    setQuestions(blank)
     setStatus({ kind: 'idle' })
   }
 
@@ -279,7 +330,7 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
       <header className="sticky top-0 z-10 bg-white shadow">
         <div className="mx-auto flex max-w-4xl items-center gap-3 px-4 py-3">
           <button
-            onClick={onBack}
+            onClick={handleBack}
             className="flex items-center gap-1 rounded-lg px-3 py-2 font-semibold text-gray-600 hover:bg-gray-100"
           >
             <ArrowLeft className="h-5 w-5" />
@@ -306,8 +357,30 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
       <div className="mx-auto max-w-4xl space-y-6 px-4 py-6">
         {questions.map((q, i) => (
           <section key={q.key} className="space-y-4 rounded-2xl bg-white p-5 shadow">
-            <div className="flex items-center justify-between gap-3">
-              <h2 className="text-lg font-black text-violet-700">Question {i + 1}</h2>
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-1">
+                <h2 className="mr-1 text-lg font-black text-violet-700">Question {i + 1}</h2>
+                <button
+                  type="button"
+                  onClick={() => moveQuestion(i, -1)}
+                  disabled={i === 0}
+                  title="Monter la question"
+                  aria-label={`Monter la question ${i + 1}`}
+                  className="rounded-lg p-1.5 text-gray-400 hover:bg-violet-50 hover:text-violet-700 disabled:invisible"
+                >
+                  <ArrowUp className="h-5 w-5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => moveQuestion(i, 1)}
+                  disabled={i === questions.length - 1}
+                  title="Descendre la question"
+                  aria-label={`Descendre la question ${i + 1}`}
+                  className="rounded-lg p-1.5 text-gray-400 hover:bg-violet-50 hover:text-violet-700 disabled:invisible"
+                >
+                  <ArrowDown className="h-5 w-5" />
+                </button>
+              </div>
               <div className="flex items-center gap-2">
                 <div className="flex items-center gap-1 rounded-lg bg-gray-100 p-1">
                   <Clock className="ml-1 h-4 w-4 text-gray-500" />
@@ -328,7 +401,7 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
                 </div>
                 <button
                   type="button"
-                  onClick={() => removeQuestion(q.key)}
+                  onClick={() => removeQuestion(q, i + 1)}
                   disabled={questions.length === 1}
                   title="Supprimer la question"
                   className="rounded-lg p-2 text-gray-400 hover:bg-red-50 hover:text-red-600 disabled:cursor-not-allowed disabled:opacity-30 disabled:hover:bg-transparent disabled:hover:text-gray-400"
@@ -401,7 +474,7 @@ export default function CreateQuiz({ onBack, quizId }: CreateQuizProps) {
       </div>
 
       {/* Barre d'enregistrement */}
-      <footer className="fixed inset-x-0 bottom-0 border-t bg-white/95 shadow-[0_-4px_12px_rgba(0,0,0,0.08)] backdrop-blur">
+      <footer className="fixed inset-x-0 bottom-0 border-t border-gray-200 bg-white/95 shadow-[0_-4px_12px_rgba(0,0,0,0.08)] backdrop-blur">
         <div className="mx-auto max-w-4xl space-y-3 px-4 py-3">
           {status.kind === 'error' && (
             <div

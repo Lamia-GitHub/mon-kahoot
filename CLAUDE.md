@@ -14,6 +14,7 @@ Application web de quiz en temps réel (type Kahoot) : un hôte lance une partie
   - Routage par fragment d'URL (`src/lib/route.ts`, pas de 404 sur hébergeur statique) :
     `/` → interface Participant (`src/pages/ParticipantApp.tsx`, uniquement « Rejoindre une partie », aucun lien animateur) ;
     `#/admin` → interface Animateur (`src/pages/AdminApp.tsx`, code `VITE_ADMIN_PIN` demandé à l'ouverture, chaque écran interne revient à l'espace animateur).
+  - L'espace hôte est chargé à part (`React.lazy` dans `src/App.tsx`) : les participants ne le téléchargent pas.
   - Le QR code du lobby est généré localement (`qrcode.react`) et pointe vers l'URL participant (sans `#/admin`).
   - `vite.config.ts` utilise `base: './'` pour fonctionner dans un sous-dossier.
 
@@ -34,7 +35,9 @@ Application web de quiz en temps réel (type Kahoot) : un hôte lance une partie
 - Historique : une question qui a déjà reçu des réponses n'est jamais supprimée ni réécrite ; `save_quiz` l'archive (`archived_at` renseigné, `position` vide) et crée une nouvelle version si son contenu change. Toute requête sur les questions « actuelles » d'un quiz (jeu, éditeur, compteurs) doit filtrer `archived_at is null` ; les statistiques (`src/lib/stats.ts`) lisent aussi les versions archivées.
 - Scripts de modification de fichiers : ne jamais utiliser `String.replace` avec un texte de remplacement contenant `$` (SQL `$$`) — utiliser `split/join` ou des tranches.
 - Tables : `quizzes`, `questions`, `game_sessions` (code PIN), `players`, `answers`.
-- Realtime activé sur `game_sessions`, `players`, `answers`.
+- Realtime activé sur `game_sessions`, `players`, `answers`. Chaque écran de jeu relit aussi l'état réel à intervalle régulier (`startSafetyPolling`, `src/lib/realtime.ts`) : la partie doit continuer même si le temps réel est bloqué. Côté participant, `mostAdvanced` empêche une lecture en retard de faire reculer l'écran.
+- Une lecture échouée n'est jamais traitée comme « aucune donnée » (ex. ne pas afficher « Temps écoulé » sur une coupure réseau).
+- Offre gratuite : Supabase met le projet en pause après environ une semaine sans utilisation. Le réactiver depuis le tableau de bord.
 - Toute modification du schéma doit être reportée dans `schema.sql` ET dans `src/types/database.ts`.
 
 ## Commandes
@@ -47,4 +50,4 @@ Application web de quiz en temps réel (type Kahoot) : un hôte lance une partie
 ## Conventions
 
 - Composants React fonctionnels + hooks, un composant par fichier dans `src/components/` ou `src/pages/`.
-- Interface en français.
+- Interface en français. Vocabulaire visible : « hôte » et « participant » (jamais « animateur » ni « joueur »).

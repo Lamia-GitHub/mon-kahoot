@@ -27,6 +27,12 @@ export function goToParticipant() {
   window.location.hash = '/'
 }
 
+// PIN transmis par le QR code de l'hôte : ?pin=123456 ('' si absent ou mal formé)
+export function pinFromUrl(): string {
+  const pin = new URLSearchParams(window.location.search).get('pin') ?? ''
+  return /^\d{6}$/.test(pin) ? pin : ''
+}
+
 // Adresse publique des participants : l'URL du site sans fragment (#/admin…) ni paramètres
 export function participantUrl(): string {
   return `${window.location.origin}${window.location.pathname}`

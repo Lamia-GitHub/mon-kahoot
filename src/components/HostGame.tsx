@@ -9,6 +9,7 @@ import {
   Loader2,
   MessageSquareText,
   SkipForward,
+  Square,
   Trophy,
   Users,
 } from 'lucide-react'
@@ -17,6 +18,8 @@ import { supabaseErrorDetails } from '../lib/errors'
 import { ANSWER_STYLES, visibleChoices } from '../lib/answerStyles'
 import { sortByScore } from '../lib/ranking'
 import { hostStorage } from '../lib/gameStorage'
+import { startSafetyPolling } from '../lib/realtime'
+import { useWakeLock } from '../lib/useWakeLock'
 import type { Answer, GameSession, Player, Question } from '../types/database'
 
 interface HostGameProps {
@@ -27,6 +30,14 @@ interface HostGameProps {
 }
 
 const MAX_OFFSET_MS = 10 * 60 * 1000
+const CLOSE_RETRY_MS = 2_000 // nouvelle tentative si la clôture d'une question échoue
+
+// Les images d'explication (jusqu'à 450 Ko chacune) sont chargées à part : la première
+// question s'affiche tout de suite, sans attendre pendant que son chrono tourne déjà.
+type HostQuestion = Pick<
+  Question,
+  'id' | 'position' | 'text' | 'choices' | 'correct_index' | 'time_limit' | 'explanation_text'
+>
 
 // Mémorise l'écart entre l'heure locale de réception et l'heure de début fixée par Supabase
 // (décalage d'horloge PC ↔ serveur + latence), pour recaler le chrono après un rafraîchissement.
@@ -52,7 +63,8 @@ function initialShownAt(session: GameSession, resumed: boolean): number {
 
 export default function HostGame({ session: initialSession, quizTitle, resumed = false, onExit }: HostGameProps) {
   const [session, setSession] = useState(initialSession)
-  const [questions, setQuestions] = useState<Question[] | null>(null)
+  const [questions, setQuestions] = useState<HostQuestion[] | null>(null)
+  const [explanationImages, setExplanationImages] = useState<Record<string, string>>({}) // par question_id
   const [players, setPlayers] = useState<Player[]>([])
   const [answers, setAnswers] = useState<Answer[]>([])
   // Heure locale d'affichage de la question : le chrono ne dépend pas du décalage d'horloge
@@ -62,6 +74,8 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
   const [error, setError] = useState<string[] | null>(null)
   const [busy, setBusy] = useState(false)
   const closingIndexRef = useRef<number | null>(null)
+  const [closeAttempt, setCloseAttempt] = useState(0) // incrémenté pour relancer une clôture échouée
+  useWakeLock()
 
   const index = session.current_question_index
   const question = questions?.[index] ?? null
@@ -85,13 +99,25 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
     void (async () => {
       const { data, error } = await supabase
         .from('questions')
-        .select('*')
+        .select('id, position, text, choices, correct_index, time_limit, explanation_text')
         .eq('quiz_id', session.quiz_id)
         .is('archived_at', null)
         .order('position')
       if (cancelled) return
-      if (error) setError(['Impossible de charger les questions.', ...supabaseErrorDetails(error)])
-      else setQuestions(data)
+      if (error) {
+        setError(['Impossible de charger les questions.', ...supabaseErrorDetails(error)])
+        return
+      }
+      setQuestions(data)
+
+      const { data: images } = await supabase
+        .from('questions')
+        .select('id, explanation_image')
+        .eq('quiz_id', session.quiz_id)
+        .is('archived_at', null)
+        .not('explanation_image', 'is', null)
+      if (cancelled || !images) return
+      setExplanationImages(Object.fromEntries(images.map((q) => [q.id, q.explanation_image ?? ''])))
     })()
     void refreshPlayers()
     return () => {
@@ -99,15 +125,34 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
     }
   }, [session.quiz_id, refreshPlayers])
 
+  const addAnswers = useCallback((incoming: Answer[]) => {
+    setAnswers((as) => {
+      const known = new Set(as.map((a) => a.id))
+      const added = incoming.filter((a) => !known.has(a.id))
+      return added.length > 0 ? [...as, ...added] : as
+    })
+  }, [])
+
+  // Relit les réponses de la question affichée (rattrape celles que le temps réel aurait manquées)
+  const questionId = question?.id
+  const refreshAnswers = useCallback(async () => {
+    if (!questionId) return
+    const { data } = await supabase
+      .from('answers')
+      .select('*')
+      .eq('session_id', session.id)
+      .eq('question_id', questionId)
+    if (data) addAnswers(data)
+  }, [session.id, questionId, addAnswers])
+  const refreshAnswersRef = useRef(refreshAnswers)
+  useEffect(() => {
+    refreshAnswersRef.current = refreshAnswers
+    void refreshAnswers() // réponses déjà données à cette question (partie reprise)
+  }, [refreshAnswers])
+
   // Réponses reçues en direct
   useEffect(() => {
-    let cancelled = false
-    const addAnswers = (incoming: Answer[]) =>
-      setAnswers((as) => {
-        const known = new Set(as.map((a) => a.id))
-        return [...as, ...incoming.filter((a) => !known.has(a.id))]
-      })
-
+    let connected = false
     const channel = supabase
       .channel(`host-game-${session.id}-${crypto.randomUUID()}`)
       .on(
@@ -115,18 +160,21 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
         { event: 'INSERT', schema: 'public', table: 'answers', filter: `session_id=eq.${session.id}` },
         (payload) => addAnswers([payload.new as Answer]),
       )
-      .subscribe(async (status) => {
-        if (status !== 'SUBSCRIBED' || cancelled) return
+      .subscribe((status) => {
+        connected = status === 'SUBSCRIBED'
         // Rattrape les réponses arrivées avant l'abonnement
-        const { data } = await supabase.from('answers').select('*').eq('session_id', session.id)
-        if (!cancelled && data) addAnswers(data)
+        if (connected) void refreshAnswersRef.current()
       })
+    const stopPolling = startSafetyPolling(
+      () => void refreshAnswersRef.current(),
+      () => connected,
+    )
 
     return () => {
-      cancelled = true
+      stopPolling()
       void supabase.removeChannel(channel)
     }
-  }, [session.id])
+  }, [session.id, addAnswers])
 
   // Première question (partie non reprise) : mesure du décalage d'horloge
   useEffect(() => {
@@ -161,20 +209,23 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
       .single()
     if (error) {
       closingIndexRef.current = null
-      setError(['Impossible d’afficher les résultats.', ...supabaseErrorDetails(error)])
+      setError(['Impossible d’afficher les résultats. Nouvelle tentative…', ...supabaseErrorDetails(error)])
+      window.setTimeout(() => setCloseAttempt((n) => n + 1), CLOSE_RETRY_MS)
     } else {
+      setError(null)
+      // Scores et réponses relus avant l'affichage : pas d'ancien classement ni d'histogramme incomplet
+      await Promise.all([refreshPlayers(), refreshAnswers()])
       setSession(data)
-      await refreshPlayers() // les scores sont mis à jour par Supabase à chaque réponse
     }
     setBusy(false)
-  }, [index, session.id, refreshPlayers])
+  }, [index, session.id, refreshPlayers, refreshAnswers])
 
   // Passage automatique aux résultats : chrono à zéro OU tout le monde a répondu
   useEffect(() => {
     if (session.status !== 'question' || !question) return
     const allAnswered = players.length > 0 && currentAnswers.length >= players.length
     if (remainingMs <= 0 || allAnswered) void closeQuestion()
-  }, [session.status, question, remainingMs, players.length, currentAnswers.length, closeQuestion])
+  }, [session.status, question, remainingMs, players.length, currentAnswers.length, closeQuestion, closeAttempt])
 
   async function goToNextQuestion() {
     setBusy(true)
@@ -198,6 +249,8 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
   }
 
   async function finishGame() {
+    // Bloque la clôture automatique : elle rouvrirait la partie si le chrono finit pendant l'envoi
+    closingIndexRef.current = index
     setBusy(true)
     setError(null)
     const { data, error } = await supabase
@@ -207,12 +260,19 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
       .select('*')
       .single()
     if (error) {
+      closingIndexRef.current = null
       setError(['Impossible de terminer la partie.', ...supabaseErrorDetails(error)])
     } else {
       await refreshPlayers()
       setSession(data)
     }
     setBusy(false)
+  }
+
+  // Fin anticipée (manque de temps, erreur de quiz…) : libère le PIN et rend le quiz modifiable
+  function handleStop() {
+    if (!window.confirm('Terminer la partie maintenant ? Le podium sera affiché avec les scores actuels.')) return
+    void finishGame()
   }
 
   const errorBox = error && (
@@ -317,6 +377,7 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
   }
 
   const showResults = session.status === 'results'
+  const explanationImage = explanationImages[question.id]
   const choices = visibleChoices(question.choices)
   const counts = question.choices.map((_, i) => currentAnswers.filter((a) => a.choice_index === i).length)
   const maxCount = Math.max(1, ...counts)
@@ -331,9 +392,21 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
           <span className="shrink-0 rounded-full bg-violet-100 px-4 py-1.5 font-black text-violet-700">
             Question {index + 1}/{questions.length}
           </span>
-          <span className="flex items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1 text-sm font-bold text-gray-600">
-            PIN {session.pin}
-          </span>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleStop}
+              disabled={busy}
+              title="Terminer la partie et afficher le podium"
+              className="flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-semibold text-gray-400 hover:bg-gray-100 hover:text-gray-700 disabled:opacity-50"
+            >
+              <Square className="h-3 w-3" />
+              Terminer
+            </button>
+            <span className="flex items-center gap-1.5 rounded-full bg-gray-100 px-3 py-1 text-sm font-bold text-gray-600">
+              PIN {session.pin}
+            </span>
+          </div>
         </div>
         <h1 className="mx-auto mt-4 max-w-5xl text-center text-3xl font-black text-gray-900 sm:text-4xl">
           {question.text}
@@ -415,7 +488,7 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
         </div>
 
         {/* Explication pédagogique (après la révélation de la bonne réponse) */}
-        {showResults && (question.explanation_text || question.explanation_image) && (
+        {showResults && (question.explanation_text || explanationImage) && (
           <section
             aria-label="Explication"
             className="overflow-hidden rounded-2xl border-4 border-amber-300 bg-amber-50 shadow-lg"
@@ -425,12 +498,12 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
             </h2>
             <div
               className={`flex flex-col gap-5 p-5 ${
-                question.explanation_text && question.explanation_image ? "md:flex-row md:items-start" : "items-center"
+                question.explanation_text && explanationImage ? 'md:flex-row md:items-start' : 'items-center'
               }`}
             >
-              {question.explanation_image && (
+              {explanationImage && (
                 <img
-                  src={question.explanation_image}
+                  src={explanationImage}
                   alt="Illustration de l'explication"
                   className="max-h-80 w-auto max-w-full self-center rounded-xl bg-white object-contain shadow md:max-w-[50%]"
                 />
@@ -469,12 +542,21 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
                 )
               })}
             </ol>
+          </section>
+        )}
+      </div>
+
+      {/* Toujours visible, sans faire défiler l'écran projeté */}
+      {showResults && (
+        <footer className="sticky bottom-0 border-t border-gray-200 bg-white/95 px-4 py-3 shadow-[0_-4px_12px_rgba(0,0,0,0.08)] backdrop-blur">
+          <div className="mx-auto flex max-w-5xl justify-end">
             <button
               type="button"
               onClick={() => void (isLast ? finishGame() : goToNextQuestion())}
               disabled={busy}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-violet-600 py-3 text-lg font-black text-white shadow-[0_4px_0_0_rgba(0,0,0,0.25)] hover:bg-violet-700 active:translate-y-0.5 active:shadow-none disabled:opacity-50"
+              className="flex items-center justify-center gap-2 rounded-xl bg-violet-600 px-6 py-3 text-lg font-black text-white shadow-[0_4px_0_0_rgba(0,0,0,0.25)] hover:bg-violet-700 active:translate-y-0.5 active:shadow-none disabled:opacity-50"
             >
+              {isLast ? 'Voir le podium final' : 'Question suivante'}
               {busy ? (
                 <Loader2 className="h-5 w-5 animate-spin" />
               ) : isLast ? (
@@ -482,11 +564,10 @@ export default function HostGame({ session: initialSession, quizTitle, resumed =
               ) : (
                 <ChevronRight className="h-5 w-5" />
               )}
-              {isLast ? 'Voir le podium final' : 'Question suivante'}
             </button>
-          </section>
-        )}
-      </div>
+          </div>
+        </footer>
+      )}
     </main>
   )
 }

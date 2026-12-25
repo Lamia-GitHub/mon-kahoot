@@ -2,6 +2,7 @@
 // Tout est calculé dans le navigateur (hébergement statique, pas de serveur).
 
 import type { PostgrestError } from '@supabase/supabase-js'
+import { sortByScore } from './ranking'
 import { supabase } from './supabase'
 import type { GameStatus } from '../types/database'
 
@@ -24,6 +25,7 @@ export interface StatsPlayer {
   session_id: string
   nickname: string
   score: number
+  joined_at: string
 }
 export interface StatsQuestion {
   id: string
@@ -79,7 +81,7 @@ export async function loadStatsData(): Promise<StatsData> {
         .range(a, b),
     ),
     fetchAllRows<StatsPlayer>((a, b) =>
-      supabase.from('players').select('id, session_id, nickname, score').order('id').range(a, b),
+      supabase.from('players').select('id, session_id, nickname, score, joined_at').order('id').range(a, b),
     ),
     // Pas d'images d'explication ici : inutiles pour les statistiques et lourdes
     fetchAllRows<StatsQuestion>((a, b) =>
@@ -220,20 +222,19 @@ export function computeStats(data: StatsData, filter: StatsFilter): StatsSummary
     for (const a of sAnswers) perQuestion.get(a.question_id)?.answers.push(a)
 
     const byPlayer = groupBy(sAnswers, (a) => a.player_id)
-    const results: PlayerResult[] = sPlayers
-      .map((p) => {
-        const pa = byPlayer.get(p.id) ?? []
-        const correct = pa.filter((a) => a.is_correct).length
-        return {
-          playerId: p.id,
-          nickname: p.nickname,
-          score: p.score,
-          correct,
-          answered: pa.length,
-          rate: played.length > 0 ? correct / played.length : 0,
-        }
-      })
-      .sort((a, b) => b.score - a.score || a.nickname.localeCompare(b.nickname))
+    // Même ordre que sur le podium
+    const results: PlayerResult[] = sortByScore(sPlayers).map((p) => {
+      const pa = byPlayer.get(p.id) ?? []
+      const correct = pa.filter((a) => a.is_correct).length
+      return {
+        playerId: p.id,
+        nickname: p.nickname,
+        score: p.score,
+        correct,
+        answered: pa.length,
+        rate: played.length > 0 ? correct / played.length : 0,
+      }
+    })
 
     const sCorrect = results.reduce((n, r) => n + r.correct, 0)
     const sAttempts = sPlayers.length * played.length

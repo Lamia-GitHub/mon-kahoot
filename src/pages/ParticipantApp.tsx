@@ -5,6 +5,7 @@ import PlayerGame from '../components/PlayerGame'
 import PlayerHome from '../components/PlayerHome'
 import PlayerLobby, { KICKED_MESSAGE } from '../components/PlayerLobby'
 import { playerStorage } from '../lib/gameStorage'
+import { pinFromUrl } from '../lib/route'
 import { supabase } from '../lib/supabase'
 import type { GameSession, Player } from '../types/database'
 
@@ -44,6 +45,9 @@ export default function ParticipantApp() {
       const session = sessionRes.data
       const player = playerRes.data
       if (!session || session.status === 'finished') return goHome()
+      // QR code d'une autre partie scanné : on suit la nouvelle, pas l'ancienne
+      const urlPin = pinFromUrl()
+      if (urlPin && urlPin !== session.pin) return goHome()
       if (!player) return goHome(KICKED_MESSAGE)
       setView(session.status === 'lobby' ? { name: 'lobby', player, session } : { name: 'game', player, session })
     })()
